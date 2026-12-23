@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.PixelFormat
 import android.graphics.Point
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
@@ -17,8 +18,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import kotlin.math.abs
 
@@ -45,13 +44,13 @@ class CaptureService : Service() {
     private var windowManager: WindowManager? = null
     private var floatingView: View? = null
     private var windowParams: WindowManager.LayoutParams? = null
-    private var label: TextView? = null
-    private var slider: SeekBar? = null
+    private var dialView: QuietDialView? = null
     private var dynamics: DynamicsProcessing? = null
     private var loudness: LoudnessEnhancer? = null
     private var effectStatus = "エフェクト初期化中"
+    private var mediaMuted = false
+    private var volumeBeforeMute = 1
 
-    private var horizontalLayout = false
     private var minimized = false
     private var dockEdge = EDGE_TOP
     private var expandedX = 0
@@ -71,6 +70,10 @@ class CaptureService : Service() {
             if (from < 0 || to < 0 || from == to) return
             val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != to) return
+            if (mediaMuted && to > 0) {
+                mediaMuted = false
+                volumeBeforeMute = to
+            }
             handleExternalMediaVolumeChange(from, to)
         }
     }
@@ -108,7 +111,6 @@ class CaptureService : Service() {
         if (floatingView == null) {
             val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
             quietStep = prefs.getInt("quiet_step", 0).coerceIn(0, QUIET_STEPS)
-            horizontalLayout = prefs.getBoolean("overlay_horizontal", false)
             minimized = prefs.getBoolean("overlay_minimized", false)
             dockEdge = prefs.getInt("overlay_dock_edge", EDGE_TOP)
             expandedX = dp(prefs.getInt("overlay_x_dp", 16))
@@ -210,16 +212,14 @@ class CaptureService : Service() {
 
     private fun updateOverlayReadout() {
         val update = Runnable {
-            val expandArrow = when (dockEdge) {
-                EDGE_TOP -> "▾"
-                EDGE_BOTTOM -> "▴"
-                EDGE_LEFT -> "›"
-                else -> "‹"
-            }
-            label?.text = if (minimized && (dockEdge == EDGE_LEFT || dockEdge == EDGE_RIGHT)) "Q\n${-5 * quietStep}\n$expandArrow"
-                          else if (minimized) "Quiet · ${-5 * quietStep} dB  $expandArrow"
-                          else "$effectStatus · ${-5 * quietStep} dB"
-            slider?.progress = quietStep
+            val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            dialView?.update(
+                quietStep,
+                audio.getStreamVolume(AudioManager.STREAM_MUSIC),
+                mediaFloor(),
+                audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
+                mediaMuted
+            )
         }
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) update.run()
         else android.os.Handler(android.os.Looper.getMainLooper()).post(update)
@@ -234,8 +234,7 @@ class CaptureService : Service() {
     private fun renderOverlay() {
         val wm = windowManager ?: return
         floatingView?.let { try { wm.removeView(it) } catch (_: Exception) { } }
-        label = null
-        slider = null
+        dialView = null
         val view = if (minimized) createDockTab() else createExpandedPanel()
         view.measure(
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
@@ -286,69 +285,64 @@ class CaptureService : Service() {
     }
 
     private fun createExpandedPanel(): View {
-        val root = LinearLayout(this).apply {
-            orientation = if (horizontalLayout) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-            setBackgroundColor(0xE6293442.toInt())
-        }
-        val heading = TextView(this).apply {
-            text = "$effectStatus · ${-5 * quietStep} dB"
-            textSize = 13f
-            setTextColor(0xFFFFFFFF.toInt())
-            setPadding(dp(10), dp(9), dp(10), dp(9))
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            contentDescription = "Quiet Overlayをドラッグして移動"
-            setOnTouchListener { _, event -> handleExpandedDrag(event) }
-        }
-        label = heading
-        val seek = SeekBar(this).apply {
-            max = QUIET_STEPS
-            progress = quietStep
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    applyQuietStep(progress)
-                    updateOverlayReadout()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-        }
-        slider = seek
-        val switch = actionText(if (horizontalLayout) "縦" else "横") { toggleLayout() }
-        val minimize = actionText("収納") { minimizeToNearestEdge() }
-        val close = actionText("閉じる") { stopSelf() }
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val dial = QuietDialView(
+            this,
+            onQuietStep = { applyQuietStep(it); updateOverlayReadout() },
+            onSystemVolume = { setSystemVolume(it) },
+            onMute = { toggleMediaMute() },
+            onClose = { stopSelf() },
+            onInfo = {
+                android.widget.Toast.makeText(this, "オレンジ線が端末の最低音量です。下のバーでさらに小さくできます。", android.widget.Toast.LENGTH_LONG).show()
+            }
+        )
+        dial.update(
+            quietStep,
+            audio.getStreamVolume(AudioManager.STREAM_MUSIC),
+            mediaFloor(),
+            audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
+            mediaMuted
+        )
+        dialView = dial
 
-        if (horizontalLayout) {
-            root.addView(heading, LinearLayout.LayoutParams(dp(88), ViewGroupLayout.WRAP_CONTENT))
-            root.addView(seek, LinearLayout.LayoutParams(dp(90), dp(44)).apply { gravity = Gravity.CENTER_VERTICAL })
-            root.addView(switch, LinearLayout.LayoutParams(dp(32), dp(44)))
-            root.addView(minimize, LinearLayout.LayoutParams(dp(36), dp(44)))
-            root.addView(close, LinearLayout.LayoutParams(dp(40), dp(44)))
+        // Drag from the narrow rim, leaving every dial control directly touchable.
+        var draggingRim = false
+        dial.setOnTouchListener { view, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                draggingRim = event.x <= dp(8) || event.x >= view.width - dp(8)
+            }
+            if (draggingRim) {
+                val handled = handleExpandedDrag(event)
+                if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) draggingRim = false
+                handled
+            } else false
+        }
+        return dial
+    }
+
+    private fun setSystemVolume(value: Int) {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        mediaMuted = false
+        quietStep = 0
+        persistQuietStep()
+        setEffectGain(0)
+        try {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, value.coerceIn(mediaFloor(), audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)), 0)
+        } catch (_: SecurityException) { }
+        updateOverlayReadout()
+    }
+
+    private fun toggleMediaMute() {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (mediaMuted) {
+            mediaMuted = false
+            try { audio.setStreamVolume(AudioManager.STREAM_MUSIC, volumeBeforeMute.coerceAtLeast(mediaFloor()), 0) } catch (_: SecurityException) { }
         } else {
-            root.addView(heading, LinearLayout.LayoutParams(ViewGroupLayout.MATCH_PARENT, ViewGroupLayout.WRAP_CONTENT))
-            root.addView(seek, LinearLayout.LayoutParams(ViewGroupLayout.MATCH_PARENT, dp(42)))
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END }
-            actions.addView(switch, LinearLayout.LayoutParams(dp(52), dp(40)))
-            actions.addView(minimize, LinearLayout.LayoutParams(dp(64), dp(40)))
-            actions.addView(close, LinearLayout.LayoutParams(dp(68), dp(40)))
-            root.addView(actions)
+            volumeBeforeMute = audio.getStreamVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(mediaFloor())
+            mediaMuted = true
+            try { audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0) } catch (_: SecurityException) { mediaMuted = false }
         }
-        return root
-    }
-
-    private object ViewGroupLayout {
-        const val MATCH_PARENT = -1
-        const val WRAP_CONTENT = -2
-    }
-
-    private fun actionText(text: String, action: () -> Unit): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        gravity = Gravity.CENTER
-        setTextColor(0xFFFFFFFF.toInt())
-        setOnClickListener { action() }
+        updateOverlayReadout()
     }
 
     private fun createDockTab(): View = TextView(this).apply {
@@ -359,15 +353,20 @@ class CaptureService : Service() {
             else -> "‹"
         }
         val sideDock = dockEdge == EDGE_LEFT || dockEdge == EDGE_RIGHT
-        text = if (sideDock) "Q\n${-5 * quietStep}\n$expandArrow" else "Quiet · ${-5 * quietStep} dB  $expandArrow"
+        text = if (sideDock) "Q\n${-5 * quietStep}\n$expandArrow" else "${if (quietStep == 0) "0" else "−${quietStep * 5}"} dB  $expandArrow"
         textSize = 13f
         gravity = Gravity.CENTER
-        setTextColor(0xFFFFFFFF.toInt())
+        setTextColor(0xFF38D2E6.toInt())
         if (sideDock) {
             minWidth = dp(52); minHeight = dp(108)
             setPadding(dp(4), dp(10), dp(4), dp(10))
         } else setPadding(dp(16), dp(10), dp(16), dp(10))
-        setBackgroundColor(0xF02B4057.toInt())
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(28).toFloat()
+            setColor(0xF50B0D1B.toInt())
+            setStroke(dp(1), 0xFF4B476C.toInt())
+        }
         contentDescription = if (sideDock) "タップして音量コントロールを展開。上下にドラッグして移動。"
                              else "タップして音量コントロールを展開。左右にドラッグして移動。"
         setOnTouchListener { _, event -> handleDockTabTouch(event) }
@@ -515,12 +514,6 @@ class CaptureService : Service() {
     private fun expandFromDock() {
         minimized = false
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("overlay_minimized", false).apply()
-        renderOverlay()
-    }
-
-    private fun toggleLayout() {
-        horizontalLayout = !horizontalLayout
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("overlay_horizontal", horizontalLayout).apply()
         renderOverlay()
     }
 
