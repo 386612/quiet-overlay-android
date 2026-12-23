@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.media.AudioManager
-import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
@@ -39,16 +38,25 @@ class CaptureService : Service() {
         createNotificationChannel()
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle("Quiet Overlay")
-            .setContentText("音量コントロールを実行中")
+            .setContentText("メディア音量を最小段にして、出力を減衰中")
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode)
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 26) startForeground(NOTIFICATION_ID, notification)
         if (floatingView == null) {
+            quietStep.set(getSharedPreferences("quiet_overlay", MODE_PRIVATE).getInt("quiet_step", 0).coerceIn(0, QUIET_STEPS))
+            pinMediaFloor()
             initializeEffect()
             showOverlay()
         }
         return START_NOT_STICKY
+    }
+
+    /** Quiet Dial pattern: hardware media stream at its floor; AudioEffect supplies the quieter range. */
+    private fun pinMediaFloor() {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val floor = maxOf(1, audio.getStreamMinVolume(AudioManager.STREAM_MUSIC))
+        try { audio.setStreamVolume(AudioManager.STREAM_MUSIC, floor, 0) } catch (_: Exception) { }
     }
 
     private fun initializeEffect() {
@@ -60,7 +68,7 @@ class CaptureService : Service() {
             ).build()
             dynamics = DynamicsProcessing(0, 0, config).also { it.enabled = true }
             effectStatus = "出力エフェクト利用中"
-            applyQuietStep(quietStep.get())
+            setEffectGain(quietStep.get())
             return
         } catch (_: RuntimeException) {
             dynamics?.release()
@@ -70,7 +78,7 @@ class CaptureService : Service() {
         try {
             loudness = LoudnessEnhancer(0).also { it.setTargetGain(0); it.enabled = true }
             effectStatus = "互換エフェクト利用中（端末依存）"
-            applyQuietStep(quietStep.get())
+            setEffectGain(quietStep.get())
         } catch (_: RuntimeException) {
             loudness?.release()
             loudness = null
@@ -79,7 +87,14 @@ class CaptureService : Service() {
     }
 
     private fun applyQuietStep(step: Int) {
-        val db = -5f * step.coerceIn(0, QUIET_STEPS) // 0, -5, ... -30 dB relative to current output
+        pinMediaFloor()
+        val safeStep = step.coerceIn(0, QUIET_STEPS)
+        getSharedPreferences("quiet_overlay", MODE_PRIVATE).edit().putInt("quiet_step", safeStep).apply()
+        setEffectGain(safeStep)
+    }
+
+    private fun setEffectGain(step: Int) {
+        val db = -5f * step.coerceIn(0, QUIET_STEPS) // 0, -5, ... -30 dB below the hardware floor
         try {
             dynamics?.setInputGainAllChannelsTo(db)
             loudness?.setTargetGain((db * 100).toInt()) // LoudnessEnhancer uses millibels
@@ -97,6 +112,7 @@ class CaptureService : Service() {
             progress = quietStep.get()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
                     quietStep.set(progress)
                     applyQuietStep(progress)
                     label.text = "${effectStatus} · ${-5 * progress} dB"
@@ -105,7 +121,7 @@ class CaptureService : Service() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
-        label.text = "${effectStatus} · 0 dB"
+        label.text = "${effectStatus} · ${-5 * quietStep.get()} dB"
         val stop = TextView(this).apply {
             text = "閉じる"; textSize = 13f; setTextColor(0xFFFFFFFF.toInt()); setPadding(14, 8, 14, 10)
             setOnClickListener { stopSelf() }

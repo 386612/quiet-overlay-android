@@ -24,7 +24,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFFF5F7FA.toInt())
         }
         root.addView(TextView(this).apply {
-            text = "Quiet Overlay\n\n端末の最小音量を基準に、その下の音量をフローティングダイヤルで調整する試作です。\n\nAndroidの出力音声エフェクトを使用します。メーカーや端末の音声処理によっては利用できない場合があります。"
+            text = "Quiet Overlay\n\n起動時にメディア音量を最小段へ合わせ、Androidの出力音声エフェクトでさらに小さくします。オーバーレイの6段階（最大−30 dB）で調整できます。\n\nエフェクト対応はメーカーや端末の音声処理に依存します。停止後もメディア音量は最小段のままです。"
             textSize = 17f
             setTextColor(0xFF182230.toInt())
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
