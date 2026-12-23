@@ -26,7 +26,7 @@ class MainActivity : Activity() {
             setBackgroundColor(0xFFF5F7FA.toInt())
         }
         root.addView(TextView(this).apply {
-            text = "Quiet Overlay\n\n起動時にメディア音量を最小段へ合わせ、Androidの出力音声エフェクトでさらに小さくします。オーバーレイの6段階（最大−30 dB）で調整できます。\n\nエフェクト対応はメーカーや端末の音声処理に依存します。停止後もメディア音量は最小段のままです。"
+            text = "Quiet Overlay\n\n起動時にメディア音量を最小段へ合わせ、Androidの出力音声エフェクトでさらに小さくします。オーバーレイの6段階（最大−30 dB）で調整できます。\n\nパネルの見出しをドラッグして移動。上下端へ寄せると小さなタブに収納され、タップで展開します。「横／縦」でレイアウトを切り替えられます。位置と向きは保存されます。\n\nエフェクト対応は端末に依存します。停止後もメディア音量は最小段のままです。"
             textSize = 17f
             setTextColor(0xFF182230.toInt())
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
