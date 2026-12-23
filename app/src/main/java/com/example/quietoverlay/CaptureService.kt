@@ -572,7 +572,7 @@ class CaptureService : Service() {
         try { loudness?.enabled = false; loudness?.release() } catch (_: Exception) { }
         dynamics = null; loudness = null
         try { floatingView?.let { windowManager?.removeView(it) } } catch (_: Exception) { }
-        floatingView = null; label = null; slider = null
+        floatingView = null; dialView = null
         if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else stopForeground(true)
         super.onDestroy()
     }
