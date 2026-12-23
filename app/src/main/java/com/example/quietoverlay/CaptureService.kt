@@ -4,9 +4,10 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
-import android.media.*
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
+import android.media.AudioManager
+import android.media.audiofx.AudioEffect
+import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -15,111 +16,98 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.concurrent.thread
 
+/** Global-output AudioEffect proof of concept; device/OEM support varies. */
 class CaptureService : Service() {
     companion object {
-        const val EXTRA_RESULT_CODE = "projection_code"
-        const val EXTRA_RESULT_DATA = "projection_data"
-        private const val CHANNEL = "quiet_overlay_capture"
+        private const val CHANNEL = "quiet_overlay_control"
         private const val NOTIFICATION_ID = 71
+        private const val QUIET_STEPS = 6
     }
 
-    private val running = AtomicBoolean(false)
-    private val gainPercent = AtomicInteger(25)
-    private var projection: MediaProjection? = null
+    private val quietStep = AtomicInteger(0)
     private var windowManager: WindowManager? = null
     private var floatingView: LinearLayout? = null
-    private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
+    private var dynamics: DynamicsProcessing? = null
+    private var loudness: LoudnessEnhancer? = null
+    private var effectStatus = "エフェクト初期化中"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) { stopSelf(); return START_NOT_STICKY }
         createNotificationChannel()
         val notification = Notification.Builder(this, CHANNEL)
             .setContentTitle("Quiet Overlay")
-            .setContentText("対応するアプリの音声を減衰中")
+            .setContentText("音量コントロールを実行中")
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        else startForeground(NOTIFICATION_ID, notification)
-
-        if (projection == null) {
-            val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-            val data = getProjectionIntent(intent)
-            if (code != Activity.RESULT_OK || data == null) { stopSelf(); return START_NOT_STICKY }
-            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            projection = manager.getMediaProjection(code, data)
-            projection?.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() { stopSelf() }
-            }, null)
+        if (Build.VERSION.SDK_INT >= 26) startForeground(NOTIFICATION_ID, notification)
+        if (floatingView == null) {
+            initializeEffect()
             showOverlay()
-            startAudioPipeline()
         }
         return START_NOT_STICKY
     }
 
-    private fun startAudioPipeline() {
-        val p = projection ?: return
-        val sampleRate = 48000
-        val channelMask = android.media.AudioFormat.CHANNEL_IN_STEREO
-        val outMask = android.media.AudioFormat.CHANNEL_OUT_STEREO
-        val encoding = android.media.AudioFormat.ENCODING_PCM_16BIT
-        val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
-        if (minBuffer <= 0) { stopSelf(); return }
-        val config = AudioPlaybackCaptureConfiguration.Builder(p)
-            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-            .addMatchingUsage(AudioAttributes.USAGE_GAME)
-            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-            .excludeUid(applicationInfo.uid)
-            .build()
-        val inputFormat = android.media.AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(channelMask).setEncoding(encoding).build()
-        val outputFormat = android.media.AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(outMask).setEncoding(encoding).build()
+    private fun initializeEffect() {
+        // Android's global output-mix session is 0. Some OEM audio stacks reject this effect.
         try {
-            audioRecord = AudioRecord.Builder().setAudioFormat(inputFormat).setBufferSizeInBytes(minBuffer * 2).setAudioPlaybackCaptureConfig(config).build()
-            val outBuffer = AudioTrack.getMinBufferSize(sampleRate, outMask, encoding).coerceAtLeast(minBuffer)
-            audioTrack = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                .setAudioFormat(outputFormat).setBufferSizeInBytes(outBuffer * 2).setTransferMode(AudioTrack.MODE_STREAM).build()
-            audioRecord?.startRecording()
-            audioTrack?.play()
-            running.set(true)
-            thread(name = "quiet-audio-loop") {
-                val data = ShortArray((minBuffer / 2).coerceAtLeast(1024))
-                while (running.get()) {
-                    val n = try { audioRecord?.read(data, 0, data.size) ?: -1 } catch (_: Exception) { -1 }
-                    if (n > 0) {
-                        val gain = gainPercent.get() / 100f
-                        for (i in 0 until n) data[i] = (data[i] * gain).toInt().toShort()
-                        try { audioTrack?.write(data, 0, n) } catch (_: Exception) { }
-                    } else if (n < 0) break
-                }
-                stopSelf()
-            }
-        } catch (_: Exception) { stopSelf() }
+            val config = DynamicsProcessing.Config.Builder(
+                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                2, false, 0, false, 0, false, 0, false
+            ).build()
+            dynamics = DynamicsProcessing(0, 0, config).also { it.enabled = true }
+            effectStatus = "出力エフェクト利用中"
+            applyQuietStep(quietStep.get())
+            return
+        } catch (_: RuntimeException) {
+            dynamics?.release()
+            dynamics = null
+        }
+        // Best-effort fallback. Negative gain support depends on the OEM implementation.
+        try {
+            loudness = LoudnessEnhancer(0).also { it.setTargetGain(0); it.enabled = true }
+            effectStatus = "互換エフェクト利用中（端末依存）"
+            applyQuietStep(quietStep.get())
+        } catch (_: RuntimeException) {
+            loudness?.release()
+            loudness = null
+            effectStatus = "この端末では出力エフェクトを利用できません"
+        }
+    }
+
+    private fun applyQuietStep(step: Int) {
+        val db = -5f * step.coerceIn(0, QUIET_STEPS) // 0, -5, ... -30 dB relative to current output
+        try {
+            dynamics?.setInputGainAllChannelsTo(db)
+            loudness?.setTargetGain((db * 100).toInt()) // LoudnessEnhancer uses millibels
+        } catch (_: RuntimeException) {
+            effectStatus = "音声エフェクトの制御に失敗しました"
+        }
     }
 
     private fun showOverlay() {
         if (!Settings.canDrawOverlays(this)) { stopSelf(); return }
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val label = TextView(this).apply { text = "Quiet Overlay · 25%"; textSize = 14f; setTextColor(0xFFFFFFFF.toInt()); setPadding(14, 10, 14, 2) }
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val label = TextView(this).apply { textSize = 14f; setTextColor(0xFFFFFFFF.toInt()); setPadding(14, 10, 14, 2) }
         val slider = SeekBar(this).apply {
-            max = 100; progress = gainPercent.get()
+            max = QUIET_STEPS
+            progress = quietStep.get()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    gainPercent.set(progress); label.text = "Quiet Overlay · ${progress}%"
+                    quietStep.set(progress)
+                    applyQuietStep(progress)
+                    label.text = "${effectStatus} · ${-5 * progress} dB"
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
+        label.text = "${effectStatus} · 0 dB"
         val stop = TextView(this).apply {
-            text = "停止"; textSize = 13f; setTextColor(0xFFFFFFFF.toInt()); setPadding(14, 8, 14, 10)
+            text = "閉じる"; textSize = 13f; setTextColor(0xFFFFFFFF.toInt()); setPadding(14, 8, 14, 10)
             setOnClickListener { stopSelf() }
         }
         val box = LinearLayout(this).apply {
@@ -134,24 +122,18 @@ class CaptureService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val channel = NotificationChannel(CHANNEL, "Quiet Overlay audio", NotificationManager.IMPORTANCE_LOW)
+            val channel = NotificationChannel(CHANNEL, "Quiet Overlay", NotificationManager.IMPORTANCE_LOW)
             (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun getProjectionIntent(intent: Intent): Intent? =
-        if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-        else intent.getParcelableExtra(EXTRA_RESULT_DATA)
-
     override fun onDestroy() {
-        running.set(false)
-        try { audioRecord?.stop() } catch (_: Exception) { }
-        try { audioTrack?.pause(); audioTrack?.flush(); audioTrack?.stop() } catch (_: Exception) { }
-        audioRecord?.release(); audioTrack?.release()
+        try { dynamics?.enabled = false; dynamics?.release() } catch (_: Exception) { }
+        try { loudness?.enabled = false; loudness?.release() } catch (_: Exception) { }
+        dynamics = null; loudness = null
         try { floatingView?.let { windowManager?.removeView(it) } } catch (_: Exception) { }
-        try { projection?.stop() } catch (_: Exception) { }
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        floatingView = null
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else stopForeground(true)
         super.onDestroy()
     }
 }
