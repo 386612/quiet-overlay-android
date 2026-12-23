@@ -38,3 +38,9 @@ Android Studioでこのフォルダーを開き、Gradle同期後にAndroid 9以
 4. 「横／縦」で操作パネルの並び方を変更できます。
 5. 物理音量アップで減衰が5 dBずつ浅くなり、0 dB後は通常音量になります。
 6. 終了するにはオーバーレイ、アプリ画面、または常駐通知の「停止」を使用します。
+
+## GitHub ActionsでAPKを作成する
+
+`.github/workflows/android-apk.yml` が `main` へのpush時に自動実行されます。GitHubの **Actions** タブから **Android APK** を選び、成功した実行の **Artifacts** にある `quiet-overlay-debug-apk` をダウンロードしてください。手動実行は **Actions → Android APK → Run workflow** から行えます。成果物の保存期間は14日です。
+
+生成物はデバッグ用APKです。Google Play配布向けの署名済みリリースAPK／AABや署名鍵の設定は含みません。
