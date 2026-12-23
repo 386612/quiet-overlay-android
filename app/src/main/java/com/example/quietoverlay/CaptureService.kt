@@ -35,6 +35,8 @@ class CaptureService : Service() {
         private const val EXTRA_PREV_STREAM_VALUE = "android.media.EXTRA_PREV_VOLUME_STREAM_VALUE"
         private const val EDGE_TOP = 1
         private const val EDGE_BOTTOM = 2
+        private const val EDGE_LEFT = 3
+        private const val EDGE_RIGHT = 4
         private const val PREFS = "quiet_overlay"
     }
 
@@ -208,8 +210,15 @@ class CaptureService : Service() {
 
     private fun updateOverlayReadout() {
         val update = Runnable {
-            val expandArrow = if (dockEdge == EDGE_TOP) "▾" else "▴"
-            label?.text = if (minimized) "Quiet · ${-5 * quietStep} dB  $expandArrow" else "$effectStatus · ${-5 * quietStep} dB"
+            val expandArrow = when (dockEdge) {
+                EDGE_TOP -> "▾"
+                EDGE_BOTTOM -> "▴"
+                EDGE_LEFT -> "›"
+                else -> "‹"
+            }
+            label?.text = if (minimized && (dockEdge == EDGE_LEFT || dockEdge == EDGE_RIGHT)) "Q\n${-5 * quietStep}\n$expandArrow"
+                          else if (minimized) "Quiet · ${-5 * quietStep} dB  $expandArrow"
+                          else "$effectStatus · ${-5 * quietStep} dB"
             slider?.progress = quietStep
         }
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) update.run()
@@ -243,10 +252,21 @@ class CaptureService : Service() {
         params.height = WindowManager.LayoutParams.WRAP_CONTENT
         if (minimized) {
             val size = displaySize()
-            val savedDockX = getSharedPreferences(PREFS, MODE_PRIVATE).getInt("overlay_dock_x_dp", -1)
-            params.x = if (savedDockX >= 0) dp(savedDockX).coerceIn(0, (size.x - view.measuredWidth).coerceAtLeast(0))
-                       else ((size.x - view.measuredWidth) / 2).coerceAtLeast(0)
-            params.y = if (dockEdge == EDGE_TOP) dp(36) else (size.y - view.measuredHeight - dp(32)).coerceAtLeast(0)
+            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+            when (dockEdge) {
+                EDGE_LEFT, EDGE_RIGHT -> {
+                    params.x = if (dockEdge == EDGE_LEFT) 0 else (size.x - view.measuredWidth).coerceAtLeast(0)
+                    val savedY = prefs.getInt("overlay_dock_y_dp", -1)
+                    params.y = if (savedY >= 0) dp(savedY).coerceIn(dp(24), (size.y - view.measuredHeight - dp(24)).coerceAtLeast(dp(24)))
+                               else ((size.y - view.measuredHeight) / 2).coerceAtLeast(0)
+                }
+                else -> {
+                    val savedX = prefs.getInt("overlay_dock_x_dp", -1)
+                    params.x = if (savedX >= 0) dp(savedX).coerceIn(0, (size.x - view.measuredWidth).coerceAtLeast(0))
+                               else ((size.x - view.measuredWidth) / 2).coerceAtLeast(0)
+                    params.y = if (dockEdge == EDGE_TOP) dp(36) else (size.y - view.measuredHeight - dp(32)).coerceAtLeast(0)
+                }
+            }
         } else {
             params.x = expandedX
             params.y = expandedY
@@ -332,14 +352,24 @@ class CaptureService : Service() {
     }
 
     private fun createDockTab(): View = TextView(this).apply {
-        val expandArrow = if (dockEdge == EDGE_TOP) "▾" else "▴"
-        text = "Quiet · ${-5 * quietStep} dB  $expandArrow"
+        val expandArrow = when (dockEdge) {
+            EDGE_TOP -> "▾"
+            EDGE_BOTTOM -> "▴"
+            EDGE_LEFT -> "›"
+            else -> "‹"
+        }
+        val sideDock = dockEdge == EDGE_LEFT || dockEdge == EDGE_RIGHT
+        text = if (sideDock) "Q\n${-5 * quietStep}\n$expandArrow" else "Quiet · ${-5 * quietStep} dB  $expandArrow"
         textSize = 13f
         gravity = Gravity.CENTER
         setTextColor(0xFFFFFFFF.toInt())
-        setPadding(dp(16), dp(10), dp(16), dp(10))
+        if (sideDock) {
+            minWidth = dp(52); minHeight = dp(108)
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+        } else setPadding(dp(16), dp(10), dp(16), dp(10))
         setBackgroundColor(0xF02B4057.toInt())
-        contentDescription = "タップして音量コントロールを展開。左右にドラッグして移動。"
+        contentDescription = if (sideDock) "タップして音量コントロールを展開。上下にドラッグして移動。"
+                             else "タップして音量コントロールを展開。左右にドラッグして移動。"
         setOnTouchListener { _, event -> handleDockTabTouch(event) }
     }
 
@@ -376,9 +406,12 @@ class CaptureService : Service() {
     private fun finishExpandedDrag() {
         val params = windowParams ?: return
         val size = displaySize()
+        val viewWidth = floatingView?.width ?: dp(200)
         val viewHeight = floatingView?.height ?: dp(180)
         val threshold = dp(56)
         when {
+            params.x <= threshold -> minimizeAt(EDGE_LEFT)
+            params.x + viewWidth >= size.x - threshold -> minimizeAt(EDGE_RIGHT)
             params.y <= threshold -> minimizeAt(EDGE_TOP)
             params.y + viewHeight >= size.y - threshold -> minimizeAt(EDGE_BOTTOM)
             else -> {
@@ -402,12 +435,20 @@ class CaptureService : Service() {
             }
             MotionEvent.ACTION_MOVE -> {
                 val dx = (event.rawX - dragRawX).toInt()
-                if (abs(dx) > dp(5) || abs(event.rawY - dragRawY) > dp(10)) didDrag = true
+                val dy = (event.rawY - dragRawY).toInt()
+                val sideDock = dockEdge == EDGE_LEFT || dockEdge == EDGE_RIGHT
+                val axisMovement = if (sideDock) abs(dy) > dp(5) else abs(dx) > dp(5)
+                if (axisMovement) didDrag = true
                 if (didDrag) {
                     val size = displaySize()
                     val view = floatingView
-                    val width = view?.width ?: dp(140)
-                    params.x = (dragStartX + dx).coerceIn(0, (size.x - width).coerceAtLeast(0))
+                    if (sideDock) {
+                        val height = view?.height ?: dp(108)
+                        params.y = (dragStartY + dy).coerceIn(dp(24), (size.y - height - dp(24)).coerceAtLeast(dp(24)))
+                    } else {
+                        val width = view?.width ?: dp(140)
+                        params.x = (dragStartX + dx).coerceIn(0, (size.x - width).coerceAtLeast(0))
+                    }
                     try { if (view != null) windowManager?.updateViewLayout(view, params) } catch (_: Exception) { }
                 }
                 return true
@@ -427,21 +468,46 @@ class CaptureService : Service() {
 
     private fun minimizeToNearestEdge() {
         val params = windowParams ?: return
-        val midpoint = displaySize().y / 2
-        minimizeAt(if (params.y < midpoint) EDGE_TOP else EDGE_BOTTOM)
+        val size = displaySize()
+        val view = floatingView
+        val width = view?.width ?: dp(200)
+        val height = view?.height ?: dp(180)
+        val nearest = listOf(
+            EDGE_LEFT to params.x,
+            EDGE_RIGHT to (size.x - params.x - width),
+            EDGE_TOP to params.y,
+            EDGE_BOTTOM to (size.y - params.y - height)
+        ).minByOrNull { it.second }?.first ?: EDGE_TOP
+        minimizeAt(nearest)
     }
 
     private fun minimizeAt(edge: Int) {
         val params = windowParams ?: return
         dockEdge = edge
         val size = displaySize()
-        expandedX = params.x
-        expandedY = if (edge == EDGE_TOP) dp(72) else (size.y - dp(260)).coerceAtLeast(dp(32))
+        expandedX = when (edge) {
+            EDGE_LEFT -> dp(72)
+            EDGE_RIGHT -> (size.x - dp(340)).coerceAtLeast(dp(24))
+            else -> params.x
+        }
+        expandedY = when (edge) {
+            EDGE_TOP -> dp(72)
+            EDGE_BOTTOM -> (size.y - dp(260)).coerceAtLeast(dp(32))
+            else -> params.y
+        }
         minimized = true
         saveExpandedPosition()
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putBoolean("overlay_minimized", true)
             .putInt("overlay_dock_edge", dockEdge)
+            .apply {
+                val density = resources.displayMetrics.density
+                if (edge == EDGE_LEFT || edge == EDGE_RIGHT) {
+                    putInt("overlay_dock_y_dp", (params.y / density).toInt())
+                } else {
+                    putInt("overlay_dock_x_dp", -1)
+                }
+            }
             .apply()
         renderOverlay()
     }
@@ -468,9 +534,10 @@ class CaptureService : Service() {
 
     private fun saveDockPosition() {
         val density = resources.displayMetrics.density
-        val x = windowParams?.x ?: 0
+        val params = windowParams
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putInt("overlay_dock_x_dp", (x / density).toInt())
+            .putInt("overlay_dock_x_dp", ((params?.x ?: 0) / density).toInt())
+            .putInt("overlay_dock_y_dp", ((params?.y ?: 0) / density).toInt())
             .putInt("overlay_dock_edge", dockEdge)
             .putBoolean("overlay_minimized", true)
             .apply()
